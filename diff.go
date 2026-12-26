@@ -1,0 +1,756 @@
+package main
+
+import (
+	"fmt"
+	"net/url"
+	"reflect"
+	"sort"
+	"strings"
+)
+
+// unknown marks a value Terraform only learns during apply.
+type unknown struct{}
+
+const untilApply = "not known until apply"
+
+func isUnknown(v any) bool { _, ok := v.(unknown); return ok }
+
+// overlayUnknown puts unknown{} wherever after_unknown is true.
+func overlayUnknown(v, unk any) any {
+	switch u := unk.(type) {
+	case bool:
+		if u {
+			return unknown{}
+		}
+	case map[string]any:
+		m, _ := v.(map[string]any)
+		out := map[string]any{}
+		for k, x := range m {
+			out[k] = x
+		}
+		for k, x := range u {
+			if merged := overlayUnknown(out[k], x); merged != nil {
+				out[k] = merged
+			}
+		}
+		if v == nil && len(out) == 0 {
+			return nil
+		}
+		return out
+	case []any:
+		l, _ := v.([]any)
+		if v == nil && len(u) == 0 {
+			return nil
+		}
+		out := append([]any{}, l...)
+		for i, x := range u {
+			if i >= len(out) {
+				out = append(out, nil)
+			}
+			out[i] = overlayUnknown(out[i], x)
+		}
+		return out
+	}
+	return v
+}
+
+// get walks nested objects. An unknown parent makes the child unknown.
+func get(v any, path ...string) any {
+	for _, k := range path {
+		if isUnknown(v) {
+			return v
+		}
+		m, _ := v.(map[string]any)
+		v = m[k]
+	}
+	return v
+}
+
+// choice names the one key set in a `{ always_ask = {} }` style object:
+// "" when nothing is set, "?" when it is unknown or not a shape we know.
+func choice(v any) string {
+	if v == nil {
+		return ""
+	}
+	m, ok := v.(map[string]any)
+	if !ok { // includes unknown{}
+		return "?"
+	}
+	found := ""
+	for k, x := range m {
+		if x == nil {
+			continue
+		}
+		if isUnknown(x) || found != "" {
+			return "?"
+		}
+		found = k
+	}
+	return found
+}
+
+// list returns the items, and false if the list or any item is unknown.
+func list(v any) ([]any, bool) {
+	if v == nil {
+		return nil, true
+	}
+	l, ok := v.([]any)
+	for _, x := range l {
+		if isUnknown(x) {
+			return nil, false
+		}
+	}
+	return l, ok
+}
+
+func stringSet(v any) (map[string]bool, bool) {
+	l, ok := list(v)
+	out := map[string]bool{}
+	for _, x := range l {
+		out[fmt.Sprint(x)] = true
+	}
+	return out, ok
+}
+
+func keys[V any](ms ...map[string]V) []string {
+	seen := map[string]bool{}
+	for _, m := range ms {
+		for k := range m {
+			seen[k] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+type differ struct {
+	create   bool
+	redact   map[string]bool
+	findings []finding
+}
+
+func (d *differ) add(s severity, subject, change string) {
+	d.findings = append(d.findings, finding{s, subject, change})
+}
+
+// markSensitive remembers values marked sensitive, so q never prints them.
+func (d *differ) markSensitive(v, sens any) {
+	switch x := v.(type) {
+	case string:
+		if sens == true && x != "" {
+			d.redact[x] = true
+		}
+	case map[string]any:
+		m, _ := sens.(map[string]any)
+		for k, y := range x {
+			if sens == true {
+				d.markSensitive(y, true)
+			} else {
+				d.markSensitive(y, m[k])
+			}
+		}
+	case []any:
+		l, _ := sens.([]any)
+		for i, y := range x {
+			if sens == true {
+				d.markSensitive(y, true)
+			} else if i < len(l) {
+				d.markSensitive(y, l[i])
+			}
+		}
+	}
+}
+
+// q quotes a value from the plan for Markdown.
+func (d *differ) q(v any) string {
+	if isUnknown(v) {
+		return "(" + untilApply + ")"
+	}
+	s := fmt.Sprint(v)
+	if d.redact[s] {
+		return "(sensitive)"
+	}
+	return codeSpan(s)
+}
+
+// codeSpan stops plan text from breaking out into the PR comment.
+func codeSpan(s string) string {
+	return "`" + strings.Map(func(r rune) rune {
+		if r == '`' || r < ' ' || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, s) + "`"
+}
+
+// ---- agents ----
+
+// level orders tool policies from least to most access.
+type level int
+
+const (
+	off level = iota
+	ask
+	auto
+	allow
+	levelUnknown level = -1
+)
+
+func (l level) String() string {
+	switch l {
+	case off:
+		return "off"
+	case ask:
+		return "`always_ask`"
+	case auto:
+		return "`auto`"
+	case allow:
+		return "`always_allow` (runs without asking)"
+	}
+	return untilApply
+}
+
+// toolLevel applies the provider's rules: the tool's own setting, then the
+// toolset's default_config, then the built-in default.
+func toolLevel(cfg, def any, fallback level) level {
+	enabled := get(cfg, "enabled")
+	if enabled == nil {
+		enabled = get(def, "enabled")
+	}
+	if enabled == false {
+		return off
+	}
+	// Left out, enabled plans as unknown. Assume true: it's the default, and
+	// the widest it can turn out to be.
+	policy := choice(get(cfg, "permission_policy"))
+	if policy == "" {
+		policy = choice(get(def, "permission_policy"))
+	}
+	switch policy {
+	case "":
+		return fallback
+	case "always_ask":
+		return ask
+	case "auto":
+		return auto
+	case "always_allow":
+		return allow
+	}
+	return levelUnknown
+}
+
+var builtins = []string{"bash", "edit", "glob", "grep", "read", "web_fetch", "web_search", "write"}
+
+// tool identifies one tool. For MCP, name "" is the server's default.
+type tool struct{ kind, server, name string }
+
+type toolset struct {
+	levels map[tool]level
+	web    map[string]any // settings of web_fetch and web_search
+	vague  []string       // MCP servers whose per-tool settings are unknown
+}
+
+func (t toolset) level(k tool) level {
+	if l, ok := t.levels[k]; ok {
+		return l
+	}
+	if k.kind == "mcp" { // a tool not listed follows its server's default
+		return t.levels[tool{"mcp", k.server, ""}]
+	}
+	return off
+}
+
+// parseTools returns false if any part it depends on is unknown or unfamiliar.
+func parseTools(v any) (toolset, bool) {
+	t := toolset{levels: map[tool]level{}, web: map[string]any{}}
+	items, ok := list(v)
+	if !ok {
+		return t, false
+	}
+	for _, item := range items {
+		kind := choice(item)
+		body := get(item, kind)
+		def := get(body, "default_config")
+		rawConfigs := get(body, "configs")
+		vague := isUnknown(rawConfigs) // how a left-out configs plans
+		if vague {
+			rawConfigs = nil
+		}
+		configs, ok := list(rawConfigs)
+		if !ok || (vague && kind != "mcp_toolset") {
+			return t, false
+		}
+		switch kind {
+		case "agent_toolset_20260401":
+			byName := map[string]any{}
+			for _, c := range configs {
+				name := choice(c)
+				if name == "?" {
+					return t, false
+				}
+				byName[name] = get(c, name)
+			}
+			for _, name := range builtins {
+				t.levels[tool{"builtin", "", name}] = toolLevel(byName[name], def, allow)
+				delete(byName, name)
+			}
+			for name, c := range byName { // built-in tools newer than this list
+				if name != "" {
+					t.levels[tool{"builtin", "", name}] = toolLevel(c, def, allow)
+				}
+			}
+			for _, c := range configs {
+				if name := choice(c); strings.HasPrefix(name, "web_") {
+					t.web[name] = get(c, name)
+				}
+			}
+		case "mcp_toolset":
+			server, ok := get(body, "mcp_server_name").(string)
+			if !ok {
+				return t, false
+			}
+			t.levels[tool{"mcp", server, ""}] = toolLevel(nil, def, ask)
+			if vague {
+				t.vague = append(t.vague, server)
+			}
+			for _, c := range configs {
+				name, ok := get(c, "name").(string)
+				if !ok {
+					return t, false
+				}
+				t.levels[tool{"mcp", server, name}] = toolLevel(c, def, ask)
+			}
+		case "custom":
+			name, ok := get(body, "name").(string)
+			if !ok {
+				return t, false
+			}
+			t.levels[tool{"custom", "", name}] = toolLevel(body, nil, allow)
+		default:
+			return t, false
+		}
+	}
+	return t, true
+}
+
+func (d *differ) agent(before, after any) {
+	d.tools(get(before, "tools"), get(after, "tools"))
+	d.mcpServers(get(before, "mcp_servers"), get(after, "mcp_servers"))
+	d.skills(get(before, "skills"), get(after, "skills"))
+	d.multiagent(get(before, "multiagent"), get(after, "multiagent"))
+	d.identity(get(before, "execution_identity"), get(after, "execution_identity"))
+	if d.create {
+		return
+	}
+	if b, a := get(before, "model", "id"), get(after, "model", "id"); b != a {
+		d.add(review, "model", d.q(b)+" → "+d.q(a))
+	}
+	if b, a := get(before, "system"), get(after, "system"); b != a {
+		if isUnknown(a) {
+			d.add(review, "system prompt", untilApply)
+		} else {
+			d.add(review, "system prompt", fmt.Sprintf("changed (%d → %d lines)", lines(b), lines(a)))
+		}
+	}
+}
+
+func lines(v any) int {
+	s, _ := v.(string)
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimRight(s, "\n"), "\n") + 1
+}
+
+func (d *differ) tools(before, after any) {
+	b, okB := parseTools(before)
+	a, okA := parseTools(after)
+	if !okB || !okA {
+		if !reflect.DeepEqual(before, after) {
+			d.add(unsure, "tools", "some tool settings are "+untilApply+" or not recognised")
+		}
+		return
+	}
+	all := map[tool]bool{}
+	for k := range b.levels {
+		all[k] = true
+	}
+	for k := range a.levels {
+		all[k] = true
+	}
+	for k := range all {
+		subject := d.q(k.name)
+		switch {
+		case k.kind == "custom":
+			subject = "custom tool " + subject
+		case k.kind == "mcp" && k.name == "":
+			subject = "MCP " + d.q(k.server) + " (tools not listed)"
+		case k.kind == "mcp":
+			subject = "MCP " + d.q(k.server) + " tool " + subject
+		}
+		lb, la := b.level(k), a.level(k)
+		change := fmt.Sprintf("%s → %s", lb, la)
+		switch {
+		case lb == la && la != levelUnknown:
+		case lb == levelUnknown || la == levelUnknown:
+			d.add(unsure, subject, change)
+		case la > lb:
+			d.add(wider, subject, change)
+		default:
+			d.add(narrower, subject, change)
+		}
+	}
+	for _, server := range a.vague {
+		d.add(review, "MCP "+d.q(server), "per-tool settings are "+untilApply+"; assumed to follow the server default")
+	}
+	for _, name := range []string{"web_fetch", "web_search"} {
+		k := tool{"builtin", "", name}
+		if b.level(k) != off && a.level(k) != off {
+			d.webLimits(name, b.web[name], a.web[name])
+		}
+	}
+}
+
+func covered(host string, by map[string]bool) bool {
+	for p := range by {
+		if host == p || strings.HasSuffix(host, "."+p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *differ) webLimits(name string, before, after any) {
+	subject := d.q(name)
+	b0, ok1 := stringSet(get(before, "allowed_domains"))
+	a0, ok2 := stringSet(get(after, "allowed_domains"))
+	b1, ok3 := stringSet(get(before, "blocked_domains"))
+	a1, ok4 := stringSet(get(after, "blocked_domains"))
+	if !(ok1 && ok2 && ok3 && ok4) {
+		d.add(unsure, subject, "domain limits are "+untilApply)
+	} else {
+		switch {
+		case len(b0) > 0 && len(a0) == 0:
+			d.add(wider, subject, "no longer limited to a list of domains")
+		case len(b0) == 0 && len(a0) > 0:
+			d.add(narrower, subject, "now limited to a list of domains")
+		default:
+			for _, h := range keys(a0) {
+				if !covered(h, b0) {
+					d.add(wider, subject, "can now use "+d.q(h))
+				}
+			}
+			for _, h := range keys(b0) {
+				if !covered(h, a0) {
+					d.add(narrower, subject, "can no longer use all of "+d.q(h))
+				}
+			}
+		}
+		for _, h := range keys(b1) {
+			if covered(h, a1) {
+				continue
+			}
+			reachable := len(a0) == 0 || covered(h, a0)
+			for allowed := range a0 {
+				reachable = reachable || covered(allowed, map[string]bool{h: true})
+			}
+			if reachable {
+				d.add(wider, subject, "no longer fully blocks "+d.q(h))
+			}
+		}
+		for _, h := range keys(a1) {
+			if !covered(h, b1) {
+				d.add(narrower, subject, "now blocks "+d.q(h))
+			}
+		}
+	}
+
+	for _, src := range []string{"client_tool_results", "server_tool_results", "user_input"} {
+		b, a := get(before, "url_sources", src), get(after, "url_sources", src)
+		cb, ca := choice(b), choice(a)
+		if cb == "" {
+			cb = "all"
+		}
+		if ca == "" {
+			ca = "all"
+		}
+		what := "URLs from " + codeSpan(src) + ": " + cb + " → " + ca
+		switch {
+		case ca == "?" || cb == "?":
+			d.add(unsure, subject, "URLs from "+codeSpan(src)+" are "+untilApply)
+		case ca == cb && (ca == "all" || ca == "none" || reflect.DeepEqual(a, b)):
+		case ca == "all" || cb == "none":
+			d.add(wider, subject, what)
+		case ca == "none" || cb == "all":
+			d.add(narrower, subject, what)
+		default:
+			d.add(unsure, subject, what+", with a different tool list")
+		}
+	}
+}
+
+func (d *differ) mcpServers(before, after any) {
+	parse := func(v any) (map[string]any, bool) {
+		out := map[string]any{}
+		items, ok := list(v)
+		for _, s := range items {
+			name, isStr := get(s, "url", "name").(string)
+			if !isStr {
+				return nil, false
+			}
+			out[name] = get(s, "url", "url")
+		}
+		return out, ok
+	}
+	b, okB := parse(before)
+	a, okA := parse(after)
+	if !okB || !okA {
+		d.add(unsure, "MCP servers", untilApply+" or not recognised")
+		return
+	}
+	for _, name := range keys(b, a) {
+		subject := "MCP server " + d.q(name)
+		ub, had := b[name]
+		ua, has := a[name]
+		hb, ha := host(ub), host(ua)
+		switch {
+		case !has:
+			d.add(narrower, subject, "removed")
+		case isUnknown(ua):
+			d.add(unsure, subject, "address is "+untilApply)
+		case !had:
+			d.add(wider, subject, "new connection to "+ha)
+		case hb != ha:
+			d.add(wider, subject, "now connects to "+ha+" instead of "+hb)
+		case ub != ua:
+			d.add(review, subject, "URL changed, still on "+ha)
+		}
+	}
+}
+
+// host is all we print of an MCP URL: the rest can carry a token.
+func host(v any) string {
+	s, _ := v.(string)
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "(unreadable address)"
+	}
+	return codeSpan(u.Scheme + "://" + strings.ToLower(u.Host))
+}
+
+func (d *differ) skills(before, after any) {
+	parse := func(v any) (map[string]any, bool) {
+		out := map[string]any{}
+		items, ok := list(v)
+		for _, s := range items {
+			kind := choice(s)
+			id, isStr := get(s, kind, "skill_id").(string)
+			if !isStr {
+				return nil, false
+			}
+			out[id] = get(s, kind, "version")
+		}
+		return out, ok
+	}
+	d.versioned("skill", before, after, parse)
+}
+
+// versioned compares things an agent can use that are pinned to a version.
+func (d *differ) versioned(noun string, before, after any, parse func(any) (map[string]any, bool)) {
+	b, okB := parse(before)
+	a, okA := parse(after)
+	if !okB || !okA {
+		d.add(unsure, noun+"s", "some are "+untilApply+" or not recognised")
+		return
+	}
+	for _, id := range keys(b, a) {
+		vb, had := b[id]
+		va, has := a[id]
+		switch {
+		case !had:
+			d.add(wider, noun+" "+d.q(id), "added")
+		case !has:
+			d.add(narrower, noun+" "+d.q(id), "removed")
+		case vb != va:
+			d.add(review, noun+" "+d.q(id), "version changed")
+		}
+	}
+}
+
+func agentRefs(v any) (map[string]any, bool) {
+	out := map[string]any{}
+	items, ok := list(v)
+	for _, x := range items {
+		switch choice(x) {
+		case "self":
+			out["self"] = nil
+		case "advisor": // reported as its own switch
+		case "agent":
+			id, isStr := get(x, "agent", "id").(string)
+			if !isStr {
+				return nil, false
+			}
+			out[id] = get(x, "agent", "version")
+		default:
+			return nil, false
+		}
+	}
+	return out, ok
+}
+
+func (d *differ) multiagent(before, after any) {
+	const v2 = "multiagent_20261001"
+	type caps struct {
+		on                   map[string]string // "enabled", "disabled" or "?"
+		subagents, workflows any
+	}
+	parse := func(v any) (caps, bool) {
+		c := caps{on: map[string]string{}}
+		orDefault := func(s, def string) string {
+			if s == "" {
+				return def
+			}
+			return s
+		}
+		switch choice(v) {
+		case "":
+			return c, !isUnknown(v)
+		case "coordinator":
+			c.on["starting subagents"] = "enabled"
+			c.subagents = get(v, "coordinator", "agents")
+			items, _ := list(c.subagents)
+			for _, x := range items {
+				if choice(x) == "advisor" {
+					c.on["consulting an advisor model"] = "enabled"
+				}
+			}
+			return c, true
+		case v2:
+			body := get(v, v2)
+			sub := orDefault(choice(get(body, "subagents")), "enabled")
+			wf := orDefault(choice(get(body, "workflows")), "enabled")
+			c.on["starting subagents"] = sub
+			c.on["starting workflows"] = wf
+			c.on["consulting an advisor model"] = orDefault(choice(get(body, "advisor")), "disabled")
+			if sub != "disabled" {
+				c.on["defining its own subagents"] = orDefault(choice(get(body, "subagents", "enabled", "inline_agents")), "enabled")
+				c.subagents = get(body, "subagents", "enabled", "predefined_agents")
+			}
+			if wf != "disabled" {
+				c.on["defining its own workflow agents"] = orDefault(choice(get(body, "workflows", "enabled", "inline_agents")), "enabled")
+				c.workflows = get(body, "workflows", "enabled", "predefined_agents")
+			}
+			return c, true
+		}
+		return c, false
+	}
+	b, okB := parse(before)
+	a, okA := parse(after)
+	if !okB || !okA {
+		d.add(unsure, "multiagent settings", untilApply+" or not recognised")
+		return
+	}
+	for _, k := range keys(b.on, a.on) {
+		vb, va := b.on[k], a.on[k]
+		switch {
+		case vb == "?" || va == "?":
+			d.add(unsure, k, untilApply)
+		case vb != "enabled" && va == "enabled":
+			d.add(wider, k, "now allowed")
+		case vb == "enabled" && va != "enabled":
+			d.add(narrower, k, "no longer allowed")
+		}
+	}
+	d.versioned("subagent", b.subagents, a.subagents, agentRefs)
+	d.versioned("workflow agent", b.workflows, a.workflows, agentRefs)
+}
+
+func (d *differ) identity(before, after any) {
+	if d.create && isUnknown(after) {
+		return // left out: the default service account
+	}
+	kb, ka := choice(before), choice(after)
+	rb, ra := get(before, "aws_role", "role_arn"), get(after, "aws_role", "role_arn")
+	known := func(k string) bool { return k == "" || k == "service_account" || k == "aws_role" }
+	switch {
+	case !known(kb) || !known(ka) || isUnknown(ra):
+		d.add(unsure, "identity", untilApply+" or not recognised")
+	case kb != "aws_role" && ka == "aws_role":
+		d.add(wider, "identity", "now runs as AWS role "+d.q(ra))
+	case kb == "aws_role" && ka != "aws_role":
+		d.add(narrower, "identity", "no longer runs as AWS role "+d.q(rb))
+	case rb != ra:
+		d.add(unsure, "identity", "AWS role "+d.q(rb)+" → "+d.q(ra)+"; compare what each can do")
+	}
+}
+
+// ---- environments ----
+
+func (d *differ) environment(before, after any) {
+	kind := func(v any) string {
+		switch k := choice(get(v, "config")); k {
+		case "cloud":
+			return choice(get(v, "config", "cloud", "networking"))
+		default:
+			return k
+		}
+	}
+	const subject = "network"
+	kb, ka := kind(before), kind(after)
+	switch {
+	case ka == "self_hosted":
+		if kb != ka {
+			d.add(unsure, subject, "self-hosted, so its limits are set outside Terraform")
+		}
+	case ka == "unrestricted":
+		if kb == "self_hosted" || (kb == "" && !d.create) || kb == "?" {
+			d.add(unsure, subject, "now `unrestricted`; the earlier limits aren't in the plan")
+		} else if kb != ka {
+			d.add(wider, subject, "now `unrestricted`, so it can reach any host")
+		}
+	case ka != "limited":
+		if ka == "" && kb == "" && !d.create {
+			return
+		}
+		d.add(unsure, subject, "not set or "+untilApply+"; it may be unrestricted")
+	case kb == "unrestricted":
+		d.add(narrower, subject, "`unrestricted` → `limited`")
+	case kb != "limited" && !d.create:
+		d.add(unsure, subject, "now `limited`; the earlier limits aren't in the plan")
+	default:
+		b, a := get(before, "config", "cloud", "networking", "limited"), get(after, "config", "cloud", "networking", "limited")
+		hb, okB := stringSet(get(b, "allowed_hosts"))
+		ha, okA := stringSet(get(a, "allowed_hosts"))
+		if !okA || !okB {
+			d.add(unsure, subject, "allowed hosts are "+untilApply)
+		} else {
+			for _, h := range keys(hb, ha) {
+				if !hb[h] {
+					d.add(wider, subject, "can now reach "+d.q(h))
+				} else if !ha[h] {
+					d.add(narrower, subject, "can no longer reach "+d.q(h))
+				}
+			}
+		}
+		for _, f := range [][2]string{
+			{"allow_package_managers", "public package registries"},
+			{"allow_mcp_servers", "the agent's MCP servers"},
+		} {
+			vb, va := get(b, f[0]), get(a, f[0])
+			switch {
+			case isUnknown(va) && d.create:
+				d.add(review, subject, "access to "+f[1]+" isn't set; the default is off")
+			case isUnknown(va):
+				d.add(unsure, subject, "access to "+f[1]+" is "+untilApply)
+			case va == true && vb != true:
+				d.add(wider, subject, "can now reach "+f[1])
+			case va != true && vb == true:
+				d.add(narrower, subject, "can no longer reach "+f[1])
+			}
+		}
+	}
+}

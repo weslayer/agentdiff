@@ -1,0 +1,5 @@
+/agentdiff
+/agentdiff.exe
+plan.out
+*.tfstate*
+.terraform/
