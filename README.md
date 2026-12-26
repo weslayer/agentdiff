@@ -12,6 +12,10 @@ Shows what your Claude Managed Agents could newly do if a Terraform plan were ap
 
 It only reads the plan. It needs no Anthropic credentials and changes nothing.
 
+**Early release.** Environment changes have been tested against a live Anthropic account.
+Agent changes have only been tested on offline plans made with the real provider. Start
+with `fail: false`, and please open an issue if a report looks wrong.
+
 ## GitHub Actions
 
 Add the last step to the job that already runs your plan:
@@ -31,7 +35,7 @@ jobs:
     steps:
       # ... your checkout, terraform init, and:
       - run: terraform plan -out=plan.out
-      - uses: weslayer/agentdiff@v1
+      - uses: weslayer/agentdiff@v0.1.0
         with:
           plan: plan.out
 ```
@@ -92,7 +96,8 @@ It reads `anthropic_beta_agent` and `anthropic_beta_environment`, provider 0.2.0
 provider (0.5.1), run offline with a dummy key. The update plan starts from a handmade
 state file.
 
-To release: push a `v1.2.3` tag, which builds the binaries, then move the `v1` tag to it.
+To release: update the version in the example above, then push a tag such as `v0.1.0`. That
+builds the binaries.
 
 ## License
 
