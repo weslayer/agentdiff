@@ -167,6 +167,7 @@ func needsAttention(reports []report) bool {
 
 func main() {
 	fail := flag.Bool("fail", false, "exit 2 if access gets wider or can't be determined")
+	prNumber := flag.Bool("pr-number", false, "print the pull request number from a GitHub event (used by action.sh)")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: agentdiff [-fail] [plan.json]   (reads stdin without a file)")
 		flag.PrintDefaults()
@@ -186,6 +187,21 @@ func main() {
 		}
 		defer f.Close()
 		in = f
+	}
+	if *prNumber {
+		var event struct {
+			PullRequest struct {
+				Number int `json:"number"`
+			} `json:"pull_request"`
+		}
+		if err := json.NewDecoder(in).Decode(&event); err != nil {
+			fmt.Fprintln(os.Stderr, "agentdiff:", err)
+			os.Exit(1)
+		}
+		if event.PullRequest.Number > 0 {
+			fmt.Println(event.PullRequest.Number)
+		}
+		return
 	}
 	reports, err := analyze(in)
 	if err != nil {

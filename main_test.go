@@ -110,6 +110,20 @@ func TestChanges(t *testing.T) {
 	}
 }
 
+// Approvals are tied to a hash of the report.
+func TestSamePlanSameReport(t *testing.T) {
+	b, err := os.ReadFile("testdata/create.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := run(t, string(b))
+	for i := 0; i < 200; i++ {
+		if again, _ := run(t, string(b)); again != first {
+			t.Fatalf("report changed between runs:\n%s\n%s", first, again)
+		}
+	}
+}
+
 func TestOutputIsSafe(t *testing.T) {
 	ch := update(obj{}, obj{"skills": []any{obj{"custom": obj{"skill_id": "hidden"}}, obj{"custom": obj{"skill_id": "a`\n# @team"}}}}, nil)
 	ch["after_sensitive"] = obj{"skills": []any{obj{"custom": obj{"skill_id": true}}}}

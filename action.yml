@@ -1,0 +1,42 @@
+name: agentdiff
+description: Show what your Claude Managed Agents could newly do if a Terraform plan were applied.
+branding:
+  icon: shield
+  color: orange
+inputs:
+  plan:
+    description: Saved plan file, or `terraform show -json` output ending in .json. Relative to working-directory.
+    required: true
+  working-directory:
+    description: Directory where Terraform was initialised.
+    default: .
+  fail:
+    description: Fail pull requests when access gets wider or can't be determined. Set to false to only comment.
+    default: "true"
+  approval-label:
+    description: Label that approves the report currently in the comment. Set to an empty string to turn approvals off.
+    default: agent-access-approved
+  github-token:
+    description: Token with pull-requests write access.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    # Built from the source at the ref you pinned, so there is no binary to trust.
+    - name: Build agentdiff
+      shell: bash
+      run: |
+        command -v go >/dev/null || { echo "::error::agentdiff needs Go. Add actions/setup-go before it."; exit 1; }
+        cd "$GITHUB_ACTION_PATH"
+        CGO_ENABLED=0 go build -buildvcs=false -o "$RUNNER_TEMP/agentdiff.exe" .
+    - name: Report agent access changes
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: bash "$GITHUB_ACTION_PATH/action.sh"
+      env:
+        AGENTDIFF: ${{ runner.temp }}/agentdiff.exe
+        PLAN: ${{ inputs.plan }}
+        DIR: ${{ inputs.working-directory }}
+        FAIL: ${{ inputs.fail }}
+        LABEL: ${{ inputs.approval-label }}
+        GH_TOKEN: ${{ inputs.github-token }}

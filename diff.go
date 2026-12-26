@@ -375,14 +375,27 @@ func (d *differ) tools(before, after any) {
 		}
 		return
 	}
-	all := map[tool]bool{}
+	// Sorted, because approvals depend on the same plan giving the same report.
+	all := make([]tool, 0, len(b.levels)+len(a.levels))
 	for k := range b.levels {
-		all[k] = true
+		all = append(all, k)
 	}
 	for k := range a.levels {
-		all[k] = true
+		if _, dup := b.levels[k]; !dup {
+			all = append(all, k)
+		}
 	}
-	for k := range all {
+	sort.Slice(all, func(i, j int) bool {
+		x, y := all[i], all[j]
+		if x.kind != y.kind {
+			return x.kind < y.kind
+		}
+		if x.server != y.server {
+			return x.server < y.server
+		}
+		return x.name < y.name
+	})
+	for _, k := range all {
 		subject := d.q(k.name)
 		switch {
 		case k.kind == "custom":

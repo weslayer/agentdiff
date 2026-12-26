@@ -3,3 +3,4 @@
 plan.out
 *.tfstate*
 .terraform/
+/dist/
