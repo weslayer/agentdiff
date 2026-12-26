@@ -57,7 +57,8 @@ read -r old_id old_hash <<< "$comments" || true
 
 approved=false
 if [[ $status == 2 && -n $LABEL ]]; then
-  labels=$(gh api "$issue" --jq '.labels[].name') || die "could not read the pull request's labels"
+  # Not "$issue" itself: in private repositories that also needs `issues: read`.
+  labels=$(gh api "$issue/labels?per_page=100" --jq '.[].name') || die "could not read the pull request's labels"
   if grep -Fxq -- "$LABEL" <<< "$labels"; then
     if [[ $old_hash == "$hash" ]]; then
       approved=true

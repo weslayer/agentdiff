@@ -27,8 +27,8 @@ echo "$method $path" >> "$STATE/calls"
 [[ ${FAIL_ON:-} != "$method" ]] || exit 1
 case "$method $path" in
   "GET repos/o/r/issues/7/comments?per_page=100") jq -r "$filter" "$STATE/comments" | tr -d '\r' ;;
-  "GET repos/o/r/issues/7") jq -r "$filter" "$STATE/issue" | tr -d '\r' ;;
-  "DELETE repos/o/r/issues/7/labels/agent-access-approved") echo '{"labels":[]}' > "$STATE/issue" ;;
+  "GET repos/o/r/issues/7/labels?per_page=100") jq -r "$filter" "$STATE/labels" | tr -d '\r' ;;
+  "DELETE repos/o/r/issues/7/labels/agent-access-approved") echo '[]' > "$STATE/labels" ;;
   "POST repos/o/r/issues/7/comments" | "PATCH repos/o/r/issues/comments/1")
     jq -Rs '[{id: 1, user: {type: "Bot"}, body: .}]' > "$STATE/comments" ;;
   *) echo "unexpected call: $method $path" >&2; exit 1 ;;
@@ -40,8 +40,8 @@ export GITHUB_STEP_SUMMARY=$t/summary GITHUB_EVENT_PATH=$t/event
 echo '{"format_version":"1.2","planned_values":{}}' > "$t/clean.json"
 echo '{}' > "$t/broken.json"
 
-reset() { echo '[]' > "$t/comments"; echo '{"labels":[]}' > "$t/issue"; echo '{"pull_request":{"number":7}}' > "$t/event"; }
-label() { echo '{"labels":[{"name":"bug"},{"name":"agent-access-approved"}]}' > "$t/issue"; }
+reset() { echo '[]' > "$t/comments"; echo '[]' > "$t/labels"; echo '{"pull_request":{"number":7}}' > "$t/event"; }
+label() { echo '[{"name":"bug"},{"name":"agent-access-approved"}]' > "$t/labels"; }
 # The plan always has the same name, as in a real workflow.
 run() { # plan file, expected exit code, expected writes
   cp "$1" "$t/plan.json"; : > "$t/calls"
