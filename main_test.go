@@ -87,6 +87,8 @@ func TestChanges(t *testing.T) {
 			toolset(obj{"configs": []any{obj{"bash": obj{"permission_policy": true}}}}), "Can't tell", true},
 		{"unrecognised policy", agent, bash(policy("always_ask")), bash(policy("yolo")), nil, "Can't tell", true},
 		{"unrecognised toolset", agent, obj{}, obj{"tools": []any{set("agent_toolset_2099")}}, nil, "Can't tell", true},
+		{"left-out configs use the defaults", agent, bash(policy("always_ask")), toolset(obj{}),
+			obj{"tools": []any{obj{"agent_toolset_20260401": obj{"configs": true}}}}, "`bash`: `always_ask` → `always_allow`", true},
 		{"MCP tool vs its server default", agent, mcp(), mcp(obj{"name": "del", "permission_policy": set("always_allow")}), nil, "tool `del`: `always_ask` → `always_allow`", true},
 		{"allowlist removed", agent, fetch(obj{"allowed_domains": []any{"a.com"}}), fetch(obj{}), nil, "no longer limited", true},
 		{"subdomain already allowed", agent, fetch(obj{"allowed_domains": []any{"a.com"}}), fetch(obj{"allowed_domains": []any{"a.com", "x.a.com"}}), nil, "No agent", false},

@@ -251,7 +251,7 @@ type tool struct{ kind, server, name string }
 type toolset struct {
 	levels map[tool]level
 	web    map[string]any // settings of web_fetch and web_search
-	vague  []string       // MCP servers whose per-tool settings are unknown
+	vague  []tool         // toolsets whose per-tool settings are unknown
 }
 
 func (t toolset) level(k tool) level {
@@ -281,11 +281,14 @@ func parseTools(v any) (toolset, bool) {
 			rawConfigs = nil
 		}
 		configs, ok := list(rawConfigs)
-		if !ok || (vague && kind != "mcp_toolset") {
+		if !ok {
 			return t, false
 		}
 		switch kind {
 		case "agent_toolset_20260401":
+			if vague {
+				t.vague = append(t.vague, tool{kind: "builtin"})
+			}
 			byName := map[string]any{}
 			for _, c := range configs {
 				name := choice(c)
@@ -315,7 +318,7 @@ func parseTools(v any) (toolset, bool) {
 			}
 			t.levels[tool{"mcp", server, ""}] = toolLevel(nil, def, ask)
 			if vague {
-				t.vague = append(t.vague, server)
+				t.vague = append(t.vague, tool{kind: "mcp", server: server})
 			}
 			for _, c := range configs {
 				name, ok := get(c, "name").(string)
@@ -417,8 +420,12 @@ func (d *differ) tools(before, after any) {
 			d.add(narrower, subject, change)
 		}
 	}
-	for _, server := range a.vague {
-		d.add(review, "MCP "+d.q(server), "per-tool settings are "+untilApply+"; assumed to follow the server default")
+	for _, k := range a.vague {
+		subject := "built-in tools"
+		if k.kind == "mcp" {
+			subject = "MCP " + d.q(k.server)
+		}
+		d.add(review, subject, "per-tool settings are "+untilApply+"; assumed to follow the defaults")
 	}
 	for _, name := range []string{"web_fetch", "web_search"} {
 		k := tool{"builtin", "", name}
