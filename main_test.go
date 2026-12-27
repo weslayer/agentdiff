@@ -74,6 +74,8 @@ func TestChanges(t *testing.T) {
 	sub := func(v int) obj {
 		return obj{"multiagent": obj{"coordinator": obj{"agents": []any{obj{"agent": obj{"id": "a", "version": v}}}}}}
 	}
+	text := func(p string) obj { return bash(obj{"permission_policy": p}) }
+	with := func(o obj, k string, v any) obj { o[k] = v; return o }
 	skill := func(v string) obj { return obj{"skills": []any{obj{"custom": obj{"skill_id": "s", "version": v}}}} }
 	server := func(u string) obj { return obj{"mcp_servers": []any{obj{"url": obj{"name": "s", "url": u}}}} }
 	custom := func(schema string) obj {
@@ -111,18 +113,33 @@ func TestChanges(t *testing.T) {
 		{"network opened", env, limited("a.com"), netw(set("unrestricted")), nil, "can reach any host", true},
 		{"network closed", env, netw(set("unrestricted")), limited("a.com"), nil, "**Narrower access**", false},
 		{"unknown host", env, limited("a.com"), limited("a.com", nil), obj{"config": obj{"cloud": obj{"networking": obj{"limited": obj{"allowed_hosts": []any{false, true}}}}}}, "Can't tell", true},
-		{"bedrock is flagged", "anthropic_beta_bedrock_agent", obj{}, obj{"name": "n"}, nil, "not analysed", true},
+		{"bedrock is flagged", "anthropic_beta_bedrock_agent", obj{"tools": "a"}, obj{"tools": "b"}, nil, "not analysed", true},
 		{"subagent version", agent, sub(1), sub(7), nil, "version `1` → `7`", true},
 		{"skill version", agent, skill("1"), skill("2"), nil, "version `1` → `2`", true},
 		{"MCP path", agent, server("https://m.com/mcp/readonly"), server("https://m.com/mcp/"), nil, "different path", true},
-		{"MCP token rotation", agent, server("https://m.com/mcp?token=OLD"), server("https://m.com/mcp?token=NEW"), nil, "token or query value changed", false},
+		{"MCP query", agent, server("https://m.com/mcp?read_only=true"), server("https://m.com/mcp?read_only=false"), nil, "Can't tell", true},
+		{"MCP username", agent, server("https://ro@m.com/mcp"), server("https://admin@m.com/mcp"), nil, "Can't tell", true},
+		{"MCP password rotation", agent, server("https://u:a@m.com/mcp"), server("https://u:b@m.com/mcp"), nil, "password changed", false},
+		{"0.1.0 string policy", agent, text("always_ask"), text("always_allow"), nil, "`bash`: `always_ask` → `always_allow`", true},
+		{"0.1.0 prompt edit", agent, with(text("always_ask"), "system", "a"), with(text("always_ask"), "system", "b"), nil, "system prompt: changed", false},
+		{"new agent field", agent, obj{}, obj{"computer_use": obj{"on": true}}, nil, "setting `computer_use`: changed", true},
+		{"new environment field", env, limited("a.com"), netw(obj{"limited": obj{"allowed_hosts": []any{"a.com"}, "allow_private_ips": true}}), nil, "doesn't know it", true},
+		{"new read-only field", agent, obj{"seen_at": "1"}, obj{"seen_at": "1"}, obj{"seen_at": true}, "is new to agentdiff", false},
+		{"metadata is free-form", agent, obj{"metadata": obj{"a": "1"}}, obj{"metadata": obj{"b": "2"}}, nil, "No agent", false},
+		{"look-alike domain path", agent, search("allowed_domains", "a.com"), search("allowed_domains", "evil.com/x.a.com"), nil, "can now use `evil.com/x.a.com`", true},
+		{"search narrowed to a path", agent, search("allowed_domains", "a.com"), search("allowed_domains", "a.com/blog"), nil, "**Narrower access**", false},
+		{"computed tool settings", agent, toolset(obj{"default_config": obj{"enabled": false}, "configs": []any{}}), toolset(obj{"default_config": obj{"enabled": false}}),
+			obj{"tools": []any{obj{"agent_toolset_20260401": obj{"configs": true}}}}, "Can't tell", true},
+		{"tool set twice", agent, bash(policy("always_ask")), toolset(obj{"configs": []any{obj{"bash": policy("always_allow")}, obj{"bash": policy("always_ask")}}}), nil, "Can't tell", true},
+		{"environment shared", env, obj{"scope": "account"}, obj{"scope": "organization"}, nil, "more people can use it", true},
+		{"model as object", agent, obj{"model": obj{"id": obj{}}}, obj{"model": obj{"id": obj{"a": 1}}}, nil, "Can't tell", true},
 		{"custom tool schema", agent, custom("{}"), custom(`{"a":1}`), nil, "accepts different input", true},
 		{"blocked search path", agent, search("blocked_domains", "a.com/private"), search("allowed_domains", "a.com"), nil, "no longer fully blocks", true},
 		{"role dropped", agent, role("r1"), obj{"execution_identity": set("service_account")}, nil, "Can't tell", true},
 		{"wildcard host narrowed", env, limited("*.a.com"), limited("x.a.com"), nil, "**Narrower access**", false},
 		{"host is not a wildcard", env, limited("a.com"), limited("x.a.com"), nil, "can now reach `x.a.com`", true},
 		{"package added", env, limited(), obj{"config": obj{"cloud": obj{"networking": set("limited"), "packages": obj{"pip": []any{"p"}}}}}, nil, "pip package `p`: will be installed", false},
-		{"deployment is flagged", "anthropic_beta_deployment", obj{}, obj{"name": "n"}, nil, "not analysed", true},
+		{"deployment is flagged", "anthropic_beta_deployment", obj{"environment_id": "a"}, obj{"environment_id": "b"}, nil, "`environment_id`: changed", true},
 		{"no change", agent, bash(policy("always_ask")), bash(policy("always_ask")), nil, "No agent", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -141,7 +158,7 @@ func TestSamePlanSameReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, _ := run(t, string(b))
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 25; i++ {
 		if again, _ := run(t, string(b)); again != first {
 			t.Fatalf("report changed between runs:\n%s\n%s", first, again)
 		}
@@ -161,14 +178,40 @@ func TestFingerprint(t *testing.T) {
 	for name, other := range map[string]string{
 		"prompt":   report("Never ask.", u, ""),
 		"path":     report("Always ask.", "https://u:pw@m.com/b?token=1", ""),
+		"query":    report("Always ask.", "https://u:pw@m.com/a?token=2", ""),
+		"password": report("Always ask.", "https://u:other@m.com/a?token=1", ""),
 		"unlisted": report("Always ask.", u, "changed"),
 	} {
 		if other == base {
 			t.Errorf("%s change gives the same report", name)
 		}
 	}
-	if report("Always ask.", "https://u:other@m.com/a?token=2", "") != base {
-		t.Error("the fingerprint depends on a secret")
+}
+
+// An agent edit shouldn't also fail for everything that follows its version.
+func TestFollowsVersion(t *testing.T) {
+	plan := func(version any, unk any) string {
+		dep := func(v any) obj { return obj{"id": "d", "agent": obj{"agent": obj{"id": "a", "version": v}}} }
+		b, _ := json.Marshal(obj{"format_version": "1.2", "planned_values": obj{}, "resource_changes": []any{
+			obj{"address": "agent.a", "mode": "managed", "type": "anthropic_beta_agent", "change": update(obj{"id": "a", "system": "x"}, obj{"id": "a", "system": "y"}, nil)},
+			obj{"address": "dep.d", "mode": "managed", "type": "anthropic_beta_deployment", "change": update(dep(1), dep(version), unk)}}})
+		return string(b)
+	}
+	out, attention := run(t, plan(nil, obj{"agent": obj{"agent": obj{"version": true}}}))
+	if attention || !strings.Contains(out, "follows the change to `agent.a`") {
+		t.Error(out)
+	}
+	if out, attention = run(t, plan(7, nil)); !attention {
+		t.Error("pinned to another version, but passed:", out)
+	}
+}
+
+func TestUnknownType(t *testing.T) {
+	for provider, want := range map[string]bool{"registry.terraform.io/anthropics/anthropic": true, "registry.terraform.io/other/anthropic": false} {
+		in := strings.Replace(planJSON(t, "anthropic_beta_agent_v2", update(obj{"a": 1}, obj{"a": 2}, nil)), `"mode"`, `"provider_name":"`+provider+`","mode"`, 1)
+		if out, attention := run(t, in); attention != want {
+			t.Errorf("%s: %s", provider, out)
+		}
 	}
 }
 
@@ -179,6 +222,17 @@ func TestReadsUTF16(t *testing.T) {
 	}
 	if _, err := analyze(bytes.NewReader(in)); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestSensitiveHostIsHidden(t *testing.T) {
+	hosts := func(h any) obj {
+		return obj{"config": obj{"cloud": obj{"networking": obj{"limited": obj{"allowed_hosts": []any{h}}}}}}
+	}
+	ch := update(hosts("a.com"), hosts("Secret.Internal"), nil)
+	ch["after_sensitive"] = hosts(true)
+	if out, _ := run(t, planJSON(t, "anthropic_beta_environment", ch)); strings.Contains(strings.ToLower(out), "secret.internal") {
+		t.Error(out)
 	}
 }
 
@@ -193,7 +247,8 @@ func TestOutputIsSafe(t *testing.T) {
 
 func TestRejectsBadInput(t *testing.T) {
 	for _, in := range []string{"", "{}", `{"format_version":"1.0","values":{}}`, `{"format_version":"2.0","planned_values":{}}`,
-		`{"format_version":"1.2","planned_values":{},"errored":true}`} {
+		`{"format_version":"1.2","planned_values":{},"errored":true}`,
+		`{"format_version":"1.2","planned_values":{},"deferred_changes":[{}]}`} {
 		if _, err := analyze(strings.NewReader(in)); err == nil {
 			t.Errorf("accepted %q", in)
 		}

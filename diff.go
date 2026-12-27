@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -72,9 +73,13 @@ func get(v any, path ...string) any {
 
 // choice names the one key set in a `{ always_ask = {} }` style object:
 // "" when nothing is set, "?" when it is unknown or not a shape we know.
+// Provider 0.1.0 writes some of these as plain strings.
 func choice(v any) string {
 	if v == nil {
 		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
 	}
 	m, ok := v.(map[string]any)
 	if !ok { // includes unknown{}
@@ -133,6 +138,7 @@ func keys[V any](ms ...map[string]V) []string {
 
 type differ struct {
 	create   bool
+	changed  map[string]string // IDs of agents and skills updated by this plan → address
 	redact   map[string]bool
 	findings []finding
 }
@@ -147,6 +153,7 @@ func (d *differ) markSensitive(v, sens any) {
 	case string:
 		if sens == true && x != "" {
 			d.redact[x] = true
+			d.redact[strings.ToLower(x)] = true // stringSet lowercases
 		}
 	case map[string]any:
 		m, _ := sens.(map[string]any)
@@ -192,43 +199,150 @@ func codeSpan(s string) string {
 }
 
 // fingerprint covers everything in a change, including what the report leaves
-// out, such as prompt text. Approvals depend on it. MCP URLs lose their query
-// values and password first, so a weak token can't be guessed from the hash.
+// out, such as prompt text and MCP tokens. Approvals depend on it. It isn't
+// published as is: see slowHash.
 func fingerprint(before, after any) string {
-	b, _ := json.Marshal([]any{withoutTokens(before), withoutTokens(after)})
+	b, _ := json.Marshal([]any{before, after})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 
-func withoutTokens(v any) any {
-	m, _ := v.(map[string]any)
-	servers, ok := m["mcp_servers"].([]any)
-	if !ok {
-		return v
+// slowHash makes it slow to guess a weak token from the published value.
+func slowHash(b []byte) string {
+	sum := sha256.Sum256(b)
+	for i := 0; i < 50_000; i++ {
+		sum = sha256.Sum256(sum[:])
 	}
-	out := map[string]any{}
-	for k, x := range m {
-		out[k] = x
-	}
-	var clean []any
-	for _, s := range servers {
-		u := get(s, "url", "url")
-		if str, ok := u.(string); ok {
-			u = urlShape(str)
-		}
-		clean = append(clean, []any{get(s, "url", "name"), u})
-	}
-	out["mcp_servers"] = clean
-	return out
+	return fmt.Sprintf("%x", sum)
 }
 
-// urlShape is a URL without its password and query values.
-func urlShape(s string) string {
-	u, err := url.Parse(s)
-	if err != nil {
-		return "(unreadable address)"
+// ---- fields this version doesn't know ----
+
+//go:embed known_fields.txt
+var knownFieldsFile string
+
+// knownFields lists every agent and environment field in providers 0.1.0 and
+// 0.5.1, so that a newer provider's fields are flagged instead of ignored.
+var knownFields = func() map[string]bool {
+	out := map[string]bool{}
+	for _, f := range strings.Fields(knownFieldsFile) {
+		out[f] = true
 	}
-	return fmt.Sprint(u.Scheme, "://", strings.ToLower(u.Host), u.EscapedPath(), "?", strings.Join(keys(u.Query()), "&"))
+	return out
+}()
+
+// unknownFields collects the values of unfamiliar fields by path.
+func unknownFields(v any, path string, out map[string][]any) {
+	switch x := v.(type) {
+	case []any:
+		for _, y := range x {
+			unknownFields(y, path, out)
+		}
+	case map[string]any:
+		if strings.HasSuffix(path, ".metadata") { // free-form keys
+			return
+		}
+		for _, k := range keys(x) {
+			p := path + "." + k
+			if knownFields[p] {
+				unknownFields(x[k], p, out)
+			} else if x[k] != nil {
+				out[p] = append(out[p], x[k])
+			}
+		}
+	}
 }
+
+func (d *differ) newFields(kind string, before, after any) {
+	b, a := map[string][]any{}, map[string][]any{}
+	unknownFields(before, kind, b)
+	unknownFields(after, kind, a)
+	for _, p := range keys(b, a) {
+		if reflect.DeepEqual(b[p], a[p]) {
+			continue
+		}
+		name := codeSpan(strings.TrimPrefix(p, kind+"."))
+		computed := true // new read-only fields plan as unknown on every change
+		for _, v := range a[p] {
+			computed = computed && isUnknown(v)
+		}
+		if computed && len(a[p]) > 0 {
+			d.add(review, "setting "+name, "is new to agentdiff and "+untilApply)
+		} else {
+			d.add(unsure, "setting "+name, "changed, but this version of agentdiff doesn't know it")
+		}
+	}
+}
+
+// ---- resources that aren't compared in detail ----
+
+// harmless fields can't change what an agent can reach. The rest of these are
+// set by the server.
+var harmless = map[string]bool{"name": true, "display_name": true, "description": true, "metadata": true,
+	"deletion_protection": true, "id": true, "status": true, "paused_reason": true, "version": true,
+	"created_at": true, "updated_at": true, "archived_at": true, "latest_version_id": true}
+
+// fields names what changed in a resource agentdiff doesn't analyse.
+func (d *differ) fields(sev severity) func(before, after any) {
+	return func(before, after any) {
+		if d.create {
+			d.add(sev, "resource", "new, but not analysed by agentdiff")
+			return
+		}
+		b, _ := before.(map[string]any)
+		a, _ := after.(map[string]any)
+		for _, k := range keys(b, a) {
+			if harmless[k] || reflect.DeepEqual(b[k], a[k]) {
+				continue
+			}
+			d.add(sev, codeSpan(k), "changed, but not analysed by agentdiff")
+		}
+	}
+}
+
+func (d *differ) deployment(before, after any) {
+	b, _ := before.(map[string]any)
+	a, okA := after.(map[string]any)
+	if d.create || b == nil || !okA {
+		d.add(unsure, "resource", "new, but not analysed by agentdiff")
+		return
+	}
+	rest := func(m map[string]any) map[string]any {
+		out := map[string]any{}
+		for k, v := range m {
+			switch k {
+			case "agent", "initial_events": // handled below
+			case "schedule":
+				if v != nil { // leave out the run times the server fills in
+					v = []any{get(v, "cron", "expression"), get(v, "cron", "timezone")}
+				}
+				out[k] = v
+			default:
+				out[k] = v
+			}
+		}
+		return out
+	}
+	d.fields(unsure)(rest(b), rest(a))
+	if !reflect.DeepEqual(b["initial_events"], a["initial_events"]) {
+		d.add(review, "starting message", "changed")
+	}
+	if same(b["agent"], a["agent"]) {
+		return
+	}
+	agent := func(m map[string]any) (any, any) {
+		return get(m["agent"], "agent", "id"), get(m["agent"], "agent", "version")
+	}
+	idB, vB := agent(b)
+	idA, vA := agent(a)
+	if _, isStr := idA.(string); !isStr || !same(idB, idA) {
+		d.add(unsure, "agent", d.q(idB)+" → "+d.q(idA)+"; compare what each can do")
+	} else if !same(vB, vA) {
+		d.versionChange("agent "+d.q(idA), idA, vB, vA)
+	}
+}
+
+// same compares plan values. Unlike ==, it doesn't panic on objects.
+func same(a, b any) bool { return reflect.DeepEqual(a, b) }
 
 // ---- agents ----
 
@@ -296,6 +410,7 @@ type toolset struct {
 	web    map[string]any // settings of web_fetch and web_search
 	custom map[string]any // custom tool definitions
 	vague  []tool         // toolsets whose per-tool settings are unknown
+	def    level          // the built-in toolset's default
 }
 
 func (t toolset) level(k tool) level {
@@ -310,6 +425,12 @@ func (t toolset) level(k tool) level {
 
 // parseTools returns false if any part it depends on is unknown or unfamiliar.
 func parseTools(v any) (toolset, bool) {
+	seen := map[tool]bool{}
+	repeated := func(k tool) bool { // which one wins isn't ours to guess
+		was := seen[k]
+		seen[k] = true
+		return was
+	}
 	t := toolset{levels: map[tool]level{}, web: map[string]any{}, custom: map[string]any{}}
 	items, ok := list(v)
 	if !ok {
@@ -330,13 +451,17 @@ func parseTools(v any) (toolset, bool) {
 		}
 		switch kind {
 		case "agent_toolset_20260401":
+			if repeated(tool{kind: "builtin"}) {
+				return t, false
+			}
 			if vague {
 				t.vague = append(t.vague, tool{kind: "builtin"})
+				t.def = toolLevel(nil, def, allow)
 			}
 			byName := map[string]any{}
 			for _, c := range configs {
 				name := choice(c)
-				if name == "?" {
+				if name == "?" || (name != "" && repeated(tool{"builtin", "", name})) {
 					return t, false
 				}
 				byName[name] = get(c, name)
@@ -360,20 +485,23 @@ func parseTools(v any) (toolset, bool) {
 			if !ok {
 				return t, false
 			}
+			if repeated(tool{"mcp", server, ""}) {
+				return t, false
+			}
 			t.levels[tool{"mcp", server, ""}] = toolLevel(nil, def, ask)
 			if vague {
 				t.vague = append(t.vague, tool{kind: "mcp", server: server})
 			}
 			for _, c := range configs {
 				name, ok := get(c, "name").(string)
-				if !ok {
+				if !ok || repeated(tool{"mcp", server, name}) {
 					return t, false
 				}
 				t.levels[tool{"mcp", server, name}] = toolLevel(c, def, ask)
 			}
 		case "custom":
 			name, ok := get(body, "name").(string)
-			if !ok {
+			if !ok || repeated(tool{"custom", "", name}) {
 				return t, false
 			}
 			t.levels[tool{"custom", "", name}] = toolLevel(body, nil, allow)
@@ -386,6 +514,7 @@ func parseTools(v any) (toolset, bool) {
 }
 
 func (d *differ) agent(before, after any) {
+	d.newFields("agent", before, after)
 	d.tools(get(before, "tools"), get(after, "tools"))
 	d.mcpServers(get(before, "mcp_servers"), get(after, "mcp_servers"))
 	d.skills(get(before, "skills"), get(after, "skills"))
@@ -394,10 +523,10 @@ func (d *differ) agent(before, after any) {
 	if d.create {
 		return
 	}
-	if b, a := get(before, "model", "id"), get(after, "model", "id"); b != a {
+	if b, a := get(before, "model", "id"), get(after, "model", "id"); !same(b, a) {
 		d.add(review, "model", d.q(b)+" → "+d.q(a))
 	}
-	if b, a := get(before, "system"), get(after, "system"); b != a {
+	if b, a := get(before, "system"), get(after, "system"); !same(b, a) {
 		if isUnknown(a) {
 			d.add(review, "system prompt", untilApply)
 		} else {
@@ -415,12 +544,13 @@ func lines(v any) int {
 }
 
 func (d *differ) tools(before, after any) {
+	if same(before, after) {
+		return
+	}
 	b, okB := parseTools(before)
 	a, okA := parseTools(after)
 	if !okB || !okA {
-		if !reflect.DeepEqual(before, after) {
-			d.add(unsure, "tools", "some tool settings are "+untilApply+" or not recognised")
-		}
+		d.add(unsure, "tools", "some tool settings are "+untilApply+" or not recognised")
 		return
 	}
 	// Sorted, because approvals depend on the same plan giving the same report.
@@ -466,11 +596,17 @@ func (d *differ) tools(before, after any) {
 		}
 	}
 	for _, k := range a.vague {
-		subject := "built-in tools"
+		subject, def := "built-in tools", a.def
 		if k.kind == "mcp" {
-			subject = "MCP " + d.q(k.server)
+			subject, def = "MCP "+d.q(k.server), a.level(k)
 		}
-		d.add(review, subject, "per-tool settings are "+untilApply+"; assumed to follow the defaults")
+		switch {
+		case def == allow: // already the widest it can be
+		case d.create && def != off: // new, so it's reported as wider anyway
+			d.add(review, subject, "per-tool settings are "+untilApply+"; assumed to follow the defaults")
+		default:
+			d.add(unsure, subject, "per-tool settings are "+untilApply)
+		}
 	}
 	for _, name := range keys(a.custom) {
 		cb, had := b.custom[name]
@@ -481,7 +617,7 @@ func (d *differ) tools(before, after any) {
 		if !reflect.DeepEqual(get(cb, "input_schema"), get(a.custom[name], "input_schema")) {
 			d.add(unsure, subject, "accepts different input; compare the schemas")
 		}
-		if get(cb, "description") != get(a.custom[name], "description") {
+		if !same(get(cb, "description"), get(a.custom[name], "description")) {
 			d.add(review, subject, "description changed")
 		}
 	}
@@ -493,9 +629,12 @@ func (d *differ) tools(before, after any) {
 	}
 }
 
+// covered handles subdomains, and the paths that web_search entries can have.
 func covered(host string, by map[string]bool) bool {
+	site, _, _ := strings.Cut(host, "/")
 	for p := range by {
-		if host == p || strings.HasSuffix(host, "."+p) {
+		if host == p || strings.HasPrefix(host, p+"/") || site == p ||
+			(!strings.Contains(p, "/") && strings.HasSuffix(site, "."+p)) {
 			return true
 		}
 	}
@@ -537,8 +676,7 @@ func (d *differ) webLimits(name string, before, after any) {
 				continue
 			}
 			h, path := d.q(h), h
-			site, _, _ := strings.Cut(path, "/") // web_search entries can have a path
-			reachable := len(a0) == 0 || covered(path, a0) || covered(site, a0)
+			reachable := len(a0) == 0 || covered(path, a0)
 			for allowed := range a0 {
 				reachable = reachable || covered(allowed, map[string]bool{path: true})
 			}
@@ -583,7 +721,7 @@ func (d *differ) mcpServers(before, after any) {
 		items, ok := list(v)
 		for _, s := range items {
 			name, isStr := get(s, "url", "name").(string)
-			if !isStr {
+			if _, dup := out[name]; !isStr || dup {
 				return nil, false
 			}
 			out[name] = get(s, "url", "url")
@@ -610,12 +748,25 @@ func (d *differ) mcpServers(before, after any) {
 			d.add(wider, subject, "new connection to "+ha)
 		case hb != ha:
 			d.add(wider, subject, "now connects to "+ha+" instead of "+hb)
-		case ub != ua && urlShape(fmt.Sprint(ub)) != urlShape(fmt.Sprint(ua)):
-			d.add(unsure, subject, "different path on "+ha+", which can expose different tools")
-		case ub != ua:
-			d.add(review, subject, "token or query value changed, still on "+ha)
+		case same(ub, ua):
+		case withoutPassword(ub) == withoutPassword(ua):
+			d.add(review, subject, "password changed, still on "+ha)
+		default:
+			d.add(unsure, subject, "different path, query or username on "+ha+", which can expose different tools")
 		}
 	}
+}
+
+func withoutPassword(v any) string {
+	s, _ := v.(string)
+	u, err := url.Parse(s)
+	if err != nil {
+		return s
+	}
+	if u.User != nil {
+		u.User = url.User(u.User.Username())
+	}
+	return u.String()
 }
 
 // host is all we print of an MCP URL: the rest can carry a token.
@@ -658,23 +809,34 @@ func (d *differ) versioned(noun string, before, after any, parse func(any) (map[
 		va, has := a[id]
 		switch {
 		case !had:
-			d.add(wider, noun+" "+d.q(id), "added, version "+version(va))
+			d.add(wider, noun+" "+d.q(id), "added, version "+d.version(va))
 		case !has:
 			d.add(narrower, noun+" "+d.q(id), "removed")
-		case vb != va:
-			d.add(unsure, noun+" "+d.q(id), "version "+version(vb)+" → "+version(va)+"; check what the new version can do")
+		case !same(vb, va):
+			d.versionChange(noun+" "+d.q(id), id, vb, va)
 		}
 	}
 }
 
-func version(v any) string {
+// versionChange is routine when it only follows an edit in the same plan, which
+// has its own section in the report.
+func (d *differ) versionChange(subject string, id, before, after any) {
+	s, _ := id.(string)
+	if addr := d.changed[s]; addr != "" && isUnknown(after) {
+		d.add(review, subject, "follows the change to "+codeSpan(addr)+" in this plan")
+		return
+	}
+	d.add(unsure, subject, "version "+d.version(before)+" → "+d.version(after)+"; check what the new version can do")
+}
+
+func (d *differ) version(v any) string {
 	if v == nil {
 		return "latest"
 	}
 	if isUnknown(v) {
 		return untilApply
 	}
-	return codeSpan(fmt.Sprint(v))
+	return d.q(v)
 }
 
 func agentRefs(v any) (map[string]any, bool) {
@@ -707,11 +869,13 @@ func (d *differ) multiagent(before, after any) {
 	}
 	parse := func(v any) (caps, bool) {
 		c := caps{on: map[string]string{}}
-		orDefault := func(s, def string) string {
-			if s == "" {
+		// Left out, these plan as unknown. Assuming "enabled" is safe because
+		// it's the widest; "disabled" is only assumed for a new agent.
+		setting := func(v any, def string) string {
+			if v == nil || (isUnknown(v) && (def == "enabled" || d.create)) {
 				return def
 			}
-			return s
+			return choice(v)
 		}
 		switch choice(v) {
 		case "":
@@ -729,18 +893,18 @@ func (d *differ) multiagent(before, after any) {
 			return c, true
 		case v2:
 			body := get(v, v2)
-			sub := orDefault(choice(get(body, "subagents")), "enabled")
-			wf := orDefault(choice(get(body, "workflows")), "enabled")
+			sub := setting(get(body, "subagents"), "enabled")
+			wf := setting(get(body, "workflows"), "enabled")
 			c.on["starting subagents"] = sub
 			c.on["starting workflows"] = wf
-			c.on["consulting an advisor model"] = orDefault(choice(get(body, "advisor")), "disabled")
+			c.on["consulting an advisor model"] = setting(get(body, "advisor"), "disabled")
 			c.advisor = get(body, "advisor", "enabled", "model")
 			if sub != "disabled" {
-				c.on["defining its own subagents"] = orDefault(choice(get(body, "subagents", "enabled", "inline_agents")), "enabled")
+				c.on["defining its own subagents"] = setting(get(body, "subagents", "enabled", "inline_agents"), "enabled")
 				c.subagents = get(body, "subagents", "enabled", "predefined_agents")
 			}
 			if wf != "disabled" {
-				c.on["defining its own workflow agents"] = orDefault(choice(get(body, "workflows", "enabled", "inline_agents")), "enabled")
+				c.on["defining its own workflow agents"] = setting(get(body, "workflows", "enabled", "inline_agents"), "enabled")
 				c.workflows = get(body, "workflows", "enabled", "predefined_agents")
 			}
 			return c, true
@@ -764,7 +928,7 @@ func (d *differ) multiagent(before, after any) {
 			d.add(narrower, k, "no longer allowed")
 		}
 	}
-	if b.advisor != nil && a.advisor != nil && b.advisor != a.advisor {
+	if b.advisor != nil && a.advisor != nil && !same(b.advisor, a.advisor) {
 		d.add(review, "advisor model", d.q(b.advisor)+" → "+d.q(a.advisor))
 	}
 	d.versioned("subagent", b.subagents, a.subagents, agentRefs)
@@ -785,7 +949,7 @@ func (d *differ) identity(before, after any) {
 		d.add(wider, "identity", "now runs as AWS role "+d.q(ra))
 	case kb == "aws_role" && ka != "aws_role":
 		d.add(unsure, "identity", "AWS role "+d.q(rb)+" → the default service account; compare what each can do")
-	case rb != ra:
+	case !same(rb, ra):
 		d.add(unsure, "identity", "AWS role "+d.q(rb)+" → "+d.q(ra)+"; compare what each can do")
 	}
 }
@@ -823,6 +987,14 @@ func (d *differ) packages(before, after any) {
 }
 
 func (d *differ) environment(before, after any) {
+	d.newFields("environment", before, after)
+	if b, a := get(before, "scope"), get(after, "scope"); !d.create && !same(b, a) {
+		if a == "account" {
+			d.add(narrower, "scope", d.q(b)+" → "+d.q(a))
+		} else {
+			d.add(wider, "scope", d.q(b)+" → "+d.q(a)+", so more people can use it")
+		}
+	}
 	d.packages(before, after)
 	kind := func(v any) string {
 		switch k := choice(get(v, "config")); k {

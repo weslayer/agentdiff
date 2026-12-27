@@ -20,11 +20,13 @@ type plan struct {
 	FormatVersion   string          `json:"format_version"`
 	Errored         bool            `json:"errored"`
 	PlannedValues   json.RawMessage `json:"planned_values"`
+	Deferred        []any           `json:"deferred_changes"`
 	ResourceChanges []struct {
-		Address string `json:"address"`
-		Mode    string `json:"mode"`
-		Type    string `json:"type"`
-		Change  struct {
+		Address  string `json:"address"`
+		Provider string `json:"provider_name"`
+		Mode     string `json:"mode"`
+		Type     string `json:"type"`
+		Change   struct {
 			Actions         []string `json:"actions"`
 			Before          any      `json:"before"`
 			After           any      `json:"after"`
@@ -62,7 +64,26 @@ type report struct {
 	print    string // see fingerprint
 }
 
-func analyze(r io.Reader) ([]report, error) {
+// Resources that don't decide what an agent can do. Anything else from the
+// official provider that isn't handled below is flagged.
+var ignored = map[string]bool{}
+
+func init() {
+	for _, t := range strings.Fields(`beta_claude_tag_bundle_target beta_claude_tag_slack_channel
+		beta_claude_tag_slack_workspace beta_external_storage beta_organization_webhook beta_rbac_group
+		beta_rbac_group_member beta_spend_limit beta_telemetry_destination beta_workspace compliance_settings
+		external_key federation_issuer federation_rule federation_rule_workspace rbac_group rbac_group_member
+		service_account telemetry_destination workspace workspace_member workspace_service_account`) {
+		ignored["anthropic_"+t] = true
+	}
+}
+
+func analyze(r io.Reader) (_ []report, err error) {
+	defer func() { // a crash would exit 2, which means "wider access"
+		if p := recover(); p != nil {
+			err = fmt.Errorf("could not understand this plan, please report it: %v", p)
+		}
+	}()
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
@@ -89,6 +110,20 @@ func analyze(r io.Reader) ([]report, error) {
 		return nil, errors.New("the plan errored, so it is incomplete")
 	}
 
+	if len(p.Deferred) > 0 {
+		return nil, errors.New("the plan defers some changes, so it is incomplete")
+	}
+
+	changed := map[string]string{}
+	for _, rc := range p.ResourceChanges {
+		switch rc.Type {
+		case "anthropic_beta_agent", "anthropic_beta_skill", "anthropic_skill":
+			if id, ok := get(rc.Change.Before, "id").(string); ok && strings.Join(rc.Change.Actions, ",") == "update" {
+				changed[id] = rc.Address
+			}
+		}
+	}
+
 	var reports []report
 	for _, rc := range p.ResourceChanges {
 		if rc.Mode != "managed" {
@@ -98,7 +133,7 @@ func analyze(r io.Reader) ([]report, error) {
 		if acts == "no-op" || acts == "read" {
 			continue
 		}
-		d := &differ{redact: map[string]bool{}, create: rc.Change.Before == nil}
+		d := &differ{redact: map[string]bool{}, changed: changed, create: rc.Change.Before == nil}
 		d.markSensitive(rc.Change.Before, rc.Change.BeforeSensitive)
 		d.markSensitive(rc.Change.After, rc.Change.AfterSensitive)
 		before := rc.Change.Before
@@ -110,14 +145,22 @@ func analyze(r io.Reader) ([]report, error) {
 			compare = d.agent
 		case "anthropic_beta_environment":
 			compare = d.environment
-		case "anthropic_beta_bedrock_agent", "anthropic_beta_deployment", "anthropic_beta_vault_credential":
+		case "anthropic_beta_deployment":
+			compare = d.deployment
+		case "anthropic_beta_bedrock_agent", "anthropic_beta_vault_credential", "anthropic_beta_tunnel":
 			// These decide what an agent can reach, but aren't compared yet.
-			compare = func(_, _ any) { d.add(unsure, "resource", "changed, but not analysed by agentdiff") }
+			compare = d.fields(unsure)
 		case "anthropic_skill", "anthropic_beta_skill", "anthropic_beta_memory_store", "anthropic_beta_memory",
-			"anthropic_beta_vault", "anthropic_beta_bedrock_memory_store", "anthropic_beta_bedrock_memory":
-			compare = func(_, _ any) { d.add(review, "resource", "changed, but not analysed by agentdiff") }
+			"anthropic_beta_vault", "anthropic_beta_bedrock_memory_store", "anthropic_beta_bedrock_memory",
+			"anthropic_beta_tunnel_certificate":
+			compare = d.fields(review)
 		default:
-			continue
+			if ignored[rc.Type] || !strings.HasSuffix(rc.Provider, "/anthropics/anthropic") {
+				continue
+			}
+			compare = func(_, _ any) {
+				d.add(unsure, "resource", "changed, but this version of agentdiff doesn't know this type")
+			}
 		}
 		switch acts {
 		case "delete":
@@ -175,7 +218,7 @@ func render(w io.Writer, reports []report) {
 		}
 	}
 	// Invisible in Markdown. It makes the report differ whenever the changes do.
-	fmt.Fprintf(w, "\n<!-- fingerprint %x -->\n", all.Sum(nil))
+	fmt.Fprintf(w, "\n<!-- fingerprint %s -->\n", slowHash(all.Sum(nil)))
 }
 
 func needsAttention(reports []report) bool {

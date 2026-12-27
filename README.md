@@ -56,8 +56,7 @@ date. Without `fail: false`, the check also fails.
 **To approve a change,** create the label once in your repository, then add it to the pull
 request after reading the comment. If anything
 in the reported agents or environments changes afterwards, including text the report leaves
-out such as the prompt, the label is removed and the check fails again. Two exceptions: a
-new password or query value in an MCP URL doesn't cancel an approval.
+out such as the prompt, the label is removed and the check fails again.
 
 - **The label is a convenience, not a security control.** Anyone who can add labels can
   approve, including the author. To require a second person, use CODEOWNERS and branch
@@ -93,14 +92,24 @@ changes are noted, but don't fail.
 Terraform hides MCP server addresses as `(sensitive value)`. This shows the host, so you can
 see when an agent is pointed at a different server.
 
-It reads `anthropic_beta_agent` and `anthropic_beta_environment`, provider 0.2.0 or later.
+It reads `anthropic_beta_agent` and `anthropic_beta_environment`, and has been tested with
+providers 0.1.0 and 0.5.1. Settings and Anthropic resource types that it doesn't know are
+flagged, not ignored.
+
+When a deployment, subagent or skill reference only follows an edit in the same plan, that is
+noted but doesn't fail.
 
 ## Limits
 
-- Deployments, vault credentials and Bedrock agents are flagged as changed, not analysed.
-  Skills, vaults and memory stores are noted the same way, but don't fail. Other resources
-  are ignored.
-- MCP per-tool settings that are unknown until apply are assumed to follow the server default.
+- For deployments, vault credentials, tunnels and Bedrock agents, it only names the fields
+  that changed. Skills, vaults and memory stores are noted the same way, but don't fail.
+- Organization resources, such as workspaces, service accounts, federation, RBAC and spend
+  limits, are ignored.
+- Betas, inference region and deletion protection aren't reported.
+- Provider 0.1.0 can reset a tool policy without showing it in the plan, so nothing that reads
+  the plan can catch that. Upgrading to 0.2.0 or later fixes it.
+- Jobs that use the same directory and plan name share one comment. Give each its own plan
+  name.
 - It can't judge whether a prompt or model change makes an agent behave worse.
 - It prints only the scheme and host of MCP URLs. Plan JSON itself holds secrets in plain
   text, so don't upload it as a CI artifact.
