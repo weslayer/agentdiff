@@ -23,11 +23,12 @@ Add the last step to the job that already runs your plan:
 ```yaml
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
   pull-requests: write
+  # plus whatever your own plan needs, such as id-token: write
 
 jobs:
   plan:
@@ -38,53 +39,68 @@ jobs:
       - uses: weslayer/agentdiff@v0.1.0
         with:
           plan: plan.out
+          fail: false # only comment; remove this to enforce
 ```
 
-It keeps one comment on the pull request up to date. The check fails when access gets
-wider or can't be determined.
+It comments when access gets wider or can't be determined, and keeps that one comment up to
+date. Without `fail: false`, the check also fails.
 
 | Input | Default | |
 |---|---|---|
-| `plan` | required | Saved plan, or `terraform show -json` output ending in `.json` |
+| `plan` | required | Saved plan, or `terraform show -json` output ending in `.json`. Relative to `working-directory` |
 | `working-directory` | `.` | Where Terraform was initialised |
 | `fail` | `true` | `false` only comments, which is a good way to start |
 | `approval-label` | `agent-access-approved` | Empty turns approvals off |
 | `github-token` | the job's token | Needs `pull-requests: write` |
 
 **To approve a change,** create the label once in your repository, then add it to the pull
-request after reading the comment. It approves only the report in that comment. If the
-report changes, the label is removed and the check fails again.
+request after reading the comment. If anything
+in the reported agents or environments changes afterwards, including text the report leaves
+out such as the prompt, the label is removed and the check fails again. Two exceptions: a
+new password or query value in an MCP URL doesn't cancel an approval.
 
-- Anyone who can add labels can approve, including the author. To require a second person,
-  use branch protection reviews as well.
-- Pull requests from forks get a read-only token, so they get the job summary but no
-  comment, and can't be approved by label.
-- Outside pull requests it writes the job summary and doesn't enforce anything.
+- **The label is a convenience, not a security control.** Anyone who can add labels can
+  approve, including the author. To require a second person, use CODEOWNERS and branch
+  protection.
+- With several Terraform directories, give each its own `approval-label`. A shared label is
+  removed as soon as one of the reports changes.
+- Pull requests from forks get no secrets and a read-only token, so your plan will usually
+  fail before this step. If it doesn't, there is a job summary but no comment or approval.
+- Outside pull requests, including in a merge queue, it writes the job summary and doesn't
+  enforce anything.
 - The runner needs Go, which GitHub's own runners have. OpenTofu works too.
 
 ## Command line
 
-Download a binary from the releases page, or `go install github.com/weslayer/agentdiff@latest`.
+Run `go install github.com/weslayer/agentdiff@latest`, or download a binary from the releases
+page, check it against `SHA256SUMS`, and rename it. On Windows, rename
+`agentdiff_windows_amd64.exe` to `agentdiff.exe` and run it as `.\agentdiff.exe`.
 
 ```
 terraform plan -out=plan.out
 terraform show -json plan.out | agentdiff
 ```
 
-It prints Markdown. With `-fail`, it exits 2 when access gets wider or can't be
+You can also pass a JSON file: `agentdiff plan.json`. It prints Markdown. With `-fail`, it exits 2 when access gets wider or can't be
 determined. It exits 1 on bad input.
 
 ## What it checks
 
-Tool approval policies, web domain limits, MCP servers, skills, subagents, AWS role, and
-environment network access. Model and system prompt changes are noted, but don't fail.
+Tool approval policies, web domain limits, custom tool inputs, MCP servers, skills,
+subagents, AWS role, and environment network access. Model, system prompt and package
+changes are noted, but don't fail.
+
+Terraform hides MCP server addresses as `(sensitive value)`. This shows the host, so you can
+see when an agent is pointed at a different server.
 
 It reads `anthropic_beta_agent` and `anthropic_beta_environment`, provider 0.2.0 or later.
 
 ## Limits
 
-- Bedrock agents are flagged as unsupported, not analysed.
-- Deployments, vault credentials, memory stores, packages and other resources are ignored.
+- Deployments, vault credentials and Bedrock agents are flagged as changed, not analysed.
+  Skills, vaults and memory stores are noted the same way, but don't fail. Other resources
+  are ignored.
+- MCP per-tool settings that are unknown until apply are assumed to follow the server default.
 - It can't judge whether a prompt or model change makes an agent behave worse.
 - It prints only the scheme and host of MCP URLs. Plan JSON itself holds secrets in plain
   text, so don't upload it as a CI artifact.

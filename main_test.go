@@ -71,6 +71,17 @@ func TestChanges(t *testing.T) {
 	netw := func(n obj) obj { return obj{"config": obj{"cloud": obj{"networking": n}}} }
 	limited := func(h ...any) obj { return netw(obj{"limited": obj{"allowed_hosts": h}}) }
 	role := func(arn string) obj { return obj{"execution_identity": obj{"aws_role": obj{"role_arn": arn}}} }
+	sub := func(v int) obj {
+		return obj{"multiagent": obj{"coordinator": obj{"agents": []any{obj{"agent": obj{"id": "a", "version": v}}}}}}
+	}
+	skill := func(v string) obj { return obj{"skills": []any{obj{"custom": obj{"skill_id": "s", "version": v}}}} }
+	server := func(u string) obj { return obj{"mcp_servers": []any{obj{"url": obj{"name": "s", "url": u}}}} }
+	custom := func(schema string) obj {
+		return obj{"tools": []any{obj{"custom": obj{"name": "c", "input_schema": schema}}}}
+	}
+	search := func(k, v string) obj {
+		return toolset(obj{"configs": []any{obj{"web_search": obj{k: []any{v}}}}})
+	}
 	const agent, env = "anthropic_beta_agent", "anthropic_beta_environment"
 
 	for _, c := range []struct {
@@ -100,7 +111,18 @@ func TestChanges(t *testing.T) {
 		{"network opened", env, limited("a.com"), netw(set("unrestricted")), nil, "can reach any host", true},
 		{"network closed", env, netw(set("unrestricted")), limited("a.com"), nil, "**Narrower access**", false},
 		{"unknown host", env, limited("a.com"), limited("a.com", nil), obj{"config": obj{"cloud": obj{"networking": obj{"limited": obj{"allowed_hosts": []any{false, true}}}}}}, "Can't tell", true},
-		{"bedrock is flagged", "anthropic_beta_bedrock_agent", obj{}, obj{"name": "n"}, nil, "not supported", true},
+		{"bedrock is flagged", "anthropic_beta_bedrock_agent", obj{}, obj{"name": "n"}, nil, "not analysed", true},
+		{"subagent version", agent, sub(1), sub(7), nil, "version `1` → `7`", true},
+		{"skill version", agent, skill("1"), skill("2"), nil, "version `1` → `2`", true},
+		{"MCP path", agent, server("https://m.com/mcp/readonly"), server("https://m.com/mcp/"), nil, "different path", true},
+		{"MCP token rotation", agent, server("https://m.com/mcp?token=OLD"), server("https://m.com/mcp?token=NEW"), nil, "token or query value changed", false},
+		{"custom tool schema", agent, custom("{}"), custom(`{"a":1}`), nil, "accepts different input", true},
+		{"blocked search path", agent, search("blocked_domains", "a.com/private"), search("allowed_domains", "a.com"), nil, "no longer fully blocks", true},
+		{"role dropped", agent, role("r1"), obj{"execution_identity": set("service_account")}, nil, "Can't tell", true},
+		{"wildcard host narrowed", env, limited("*.a.com"), limited("x.a.com"), nil, "**Narrower access**", false},
+		{"host is not a wildcard", env, limited("a.com"), limited("x.a.com"), nil, "can now reach `x.a.com`", true},
+		{"package added", env, limited(), obj{"config": obj{"cloud": obj{"networking": set("limited"), "packages": obj{"pip": []any{"p"}}}}}, nil, "pip package `p`: will be installed", false},
+		{"deployment is flagged", "anthropic_beta_deployment", obj{}, obj{"name": "n"}, nil, "not analysed", true},
 		{"no change", agent, bash(policy("always_ask")), bash(policy("always_ask")), nil, "No agent", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -123,6 +145,40 @@ func TestSamePlanSameReport(t *testing.T) {
 		if again, _ := run(t, string(b)); again != first {
 			t.Fatalf("report changed between runs:\n%s\n%s", first, again)
 		}
+	}
+}
+
+// An approval must not survive a change the report only summarises or omits.
+func TestFingerprint(t *testing.T) {
+	report := func(prompt, url, note string) string {
+		out, _ := run(t, planJSON(t, "anthropic_beta_agent", update(obj{"system": "x"},
+			obj{"system": prompt, "metadata": obj{"note": note}, "skills": []any{obj{"custom": obj{"skill_id": "s"}}},
+				"mcp_servers": []any{obj{"url": obj{"name": "m", "url": url}}}}, nil)))
+		return out
+	}
+	const u = "https://u:pw@m.com/a?token=1"
+	base := report("Always ask.", u, "")
+	for name, other := range map[string]string{
+		"prompt":   report("Never ask.", u, ""),
+		"path":     report("Always ask.", "https://u:pw@m.com/b?token=1", ""),
+		"unlisted": report("Always ask.", u, "changed"),
+	} {
+		if other == base {
+			t.Errorf("%s change gives the same report", name)
+		}
+	}
+	if report("Always ask.", "https://u:other@m.com/a?token=2", "") != base {
+		t.Error("the fingerprint depends on a secret")
+	}
+}
+
+func TestReadsUTF16(t *testing.T) {
+	in := []byte{0xff, 0xfe}
+	for _, c := range []byte(`{"format_version":"1.2","planned_values":{}}`) {
+		in = append(in, c, 0)
+	}
+	if _, err := analyze(bytes.NewReader(in)); err != nil {
+		t.Error(err)
 	}
 }
 

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode/utf16"
 )
 
 type plan struct {
@@ -57,12 +59,20 @@ type finding struct {
 type report struct {
 	address  string
 	findings []finding
+	print    string // see fingerprint
 }
 
 func analyze(r io.Reader) ([]report, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
+	}
+	if bytes.HasPrefix(raw, []byte("\xff\xfe")) { // PowerShell 5.1 writes UTF-16 with >
+		units := make([]uint16, len(raw)/2-1)
+		for i := range units {
+			units[i] = uint16(raw[2*i+2]) | uint16(raw[2*i+3])<<8
+		}
+		raw = []byte(string(utf16.Decode(units)))
 	}
 	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")) // PowerShell adds a BOM
 	var p plan
@@ -100,8 +110,12 @@ func analyze(r io.Reader) ([]report, error) {
 			compare = d.agent
 		case "anthropic_beta_environment":
 			compare = d.environment
-		case "anthropic_beta_bedrock_agent":
-			compare = func(_, _ any) { d.add(unsure, "Bedrock agent", "not supported by agentdiff yet") }
+		case "anthropic_beta_bedrock_agent", "anthropic_beta_deployment", "anthropic_beta_vault_credential":
+			// These decide what an agent can reach, but aren't compared yet.
+			compare = func(_, _ any) { d.add(unsure, "resource", "changed, but not analysed by agentdiff") }
+		case "anthropic_skill", "anthropic_beta_skill", "anthropic_beta_memory_store", "anthropic_beta_memory",
+			"anthropic_beta_vault", "anthropic_beta_bedrock_memory_store", "anthropic_beta_bedrock_memory":
+			compare = func(_, _ any) { d.add(review, "resource", "changed, but not analysed by agentdiff") }
 		default:
 			continue
 		}
@@ -113,20 +127,28 @@ func analyze(r io.Reader) ([]report, error) {
 		default:
 			compare(before, after)
 		}
-		if len(d.findings) > 0 {
-			reports = append(reports, report{rc.Address, d.findings})
-		}
+		// Kept even without findings, so the fingerprint covers every change.
+		reports = append(reports, report{rc.Address, d.findings, fingerprint(before, after)})
 	}
 	return reports, nil
 }
 
 func render(w io.Writer, reports []report) {
 	fmt.Fprintln(w, "## Agent access changes")
-	if len(reports) == 0 {
+	found := false
+	for _, r := range reports {
+		found = found || len(r.findings) > 0
+	}
+	if !found {
 		fmt.Fprintln(w, "\nNo agent or environment access changes found.")
 		return
 	}
+	all := sha256.New()
 	for _, r := range reports {
+		fmt.Fprintf(all, "%q %s\n", r.address, r.print)
+		if len(r.findings) == 0 {
+			continue
+		}
 		fmt.Fprintf(w, "\n### %s\n", codeSpan(r.address))
 		for sev := wider; sev <= narrower; sev++ {
 			// Group subjects that share a change, so a new toolset is one line.
@@ -152,6 +174,8 @@ func render(w io.Writer, reports []report) {
 			}
 		}
 	}
+	// Invisible in Markdown. It makes the report differ whenever the changes do.
+	fmt.Fprintf(w, "\n<!-- fingerprint %x -->\n", all.Sum(nil))
 }
 
 func needsAttention(reports []report) bool {

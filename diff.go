@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -10,6 +12,8 @@ import (
 
 // unknown marks a value Terraform only learns during apply.
 type unknown struct{}
+
+func (unknown) MarshalJSON() ([]byte, error) { return []byte(`{"unknown":true}`), nil }
 
 const untilApply = "not known until apply"
 
@@ -107,7 +111,7 @@ func stringSet(v any) (map[string]bool, bool) {
 	l, ok := list(v)
 	out := map[string]bool{}
 	for _, x := range l {
-		out[fmt.Sprint(x)] = true
+		out[strings.ToLower(fmt.Sprint(x))] = true // hosts, domains and package names
 	}
 	return out, ok
 }
@@ -187,6 +191,45 @@ func codeSpan(s string) string {
 	}, s) + "`"
 }
 
+// fingerprint covers everything in a change, including what the report leaves
+// out, such as prompt text. Approvals depend on it. MCP URLs lose their query
+// values and password first, so a weak token can't be guessed from the hash.
+func fingerprint(before, after any) string {
+	b, _ := json.Marshal([]any{withoutTokens(before), withoutTokens(after)})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+func withoutTokens(v any) any {
+	m, _ := v.(map[string]any)
+	servers, ok := m["mcp_servers"].([]any)
+	if !ok {
+		return v
+	}
+	out := map[string]any{}
+	for k, x := range m {
+		out[k] = x
+	}
+	var clean []any
+	for _, s := range servers {
+		u := get(s, "url", "url")
+		if str, ok := u.(string); ok {
+			u = urlShape(str)
+		}
+		clean = append(clean, []any{get(s, "url", "name"), u})
+	}
+	out["mcp_servers"] = clean
+	return out
+}
+
+// urlShape is a URL without its password and query values.
+func urlShape(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return "(unreadable address)"
+	}
+	return fmt.Sprint(u.Scheme, "://", strings.ToLower(u.Host), u.EscapedPath(), "?", strings.Join(keys(u.Query()), "&"))
+}
+
 // ---- agents ----
 
 // level orders tool policies from least to most access.
@@ -251,6 +294,7 @@ type tool struct{ kind, server, name string }
 type toolset struct {
 	levels map[tool]level
 	web    map[string]any // settings of web_fetch and web_search
+	custom map[string]any // custom tool definitions
 	vague  []tool         // toolsets whose per-tool settings are unknown
 }
 
@@ -266,7 +310,7 @@ func (t toolset) level(k tool) level {
 
 // parseTools returns false if any part it depends on is unknown or unfamiliar.
 func parseTools(v any) (toolset, bool) {
-	t := toolset{levels: map[tool]level{}, web: map[string]any{}}
+	t := toolset{levels: map[tool]level{}, web: map[string]any{}, custom: map[string]any{}}
 	items, ok := list(v)
 	if !ok {
 		return t, false
@@ -333,6 +377,7 @@ func parseTools(v any) (toolset, bool) {
 				return t, false
 			}
 			t.levels[tool{"custom", "", name}] = toolLevel(body, nil, allow)
+			t.custom[name] = body
 		default:
 			return t, false
 		}
@@ -404,7 +449,7 @@ func (d *differ) tools(before, after any) {
 		case k.kind == "custom":
 			subject = "custom tool " + subject
 		case k.kind == "mcp" && k.name == "":
-			subject = "MCP " + d.q(k.server) + " (tools not listed)"
+			subject = "MCP " + d.q(k.server) + " (every tool without its own setting)"
 		case k.kind == "mcp":
 			subject = "MCP " + d.q(k.server) + " tool " + subject
 		}
@@ -426,6 +471,19 @@ func (d *differ) tools(before, after any) {
 			subject = "MCP " + d.q(k.server)
 		}
 		d.add(review, subject, "per-tool settings are "+untilApply+"; assumed to follow the defaults")
+	}
+	for _, name := range keys(a.custom) {
+		cb, had := b.custom[name]
+		if !had {
+			continue
+		}
+		subject := "custom tool " + d.q(name)
+		if !reflect.DeepEqual(get(cb, "input_schema"), get(a.custom[name], "input_schema")) {
+			d.add(unsure, subject, "accepts different input; compare the schemas")
+		}
+		if get(cb, "description") != get(a.custom[name], "description") {
+			d.add(review, subject, "description changed")
+		}
 	}
 	for _, name := range []string{"web_fetch", "web_search"} {
 		k := tool{"builtin", "", name}
@@ -455,7 +513,11 @@ func (d *differ) webLimits(name string, before, after any) {
 	} else {
 		switch {
 		case len(b0) > 0 && len(a0) == 0:
-			d.add(wider, subject, "no longer limited to a list of domains")
+			var old []string
+			for _, h := range keys(b0) {
+				old = append(old, d.q(h))
+			}
+			d.add(wider, subject, "no longer limited to "+strings.Join(old, ", "))
 		case len(b0) == 0 && len(a0) > 0:
 			d.add(narrower, subject, "now limited to a list of domains")
 		default:
@@ -474,12 +536,14 @@ func (d *differ) webLimits(name string, before, after any) {
 			if covered(h, a1) {
 				continue
 			}
-			reachable := len(a0) == 0 || covered(h, a0)
+			h, path := d.q(h), h
+			site, _, _ := strings.Cut(path, "/") // web_search entries can have a path
+			reachable := len(a0) == 0 || covered(path, a0) || covered(site, a0)
 			for allowed := range a0 {
-				reachable = reachable || covered(allowed, map[string]bool{h: true})
+				reachable = reachable || covered(allowed, map[string]bool{path: true})
 			}
 			if reachable {
-				d.add(wider, subject, "no longer fully blocks "+d.q(h))
+				d.add(wider, subject, "no longer fully blocks "+h)
 			}
 		}
 		for _, h := range keys(a1) {
@@ -546,8 +610,10 @@ func (d *differ) mcpServers(before, after any) {
 			d.add(wider, subject, "new connection to "+ha)
 		case hb != ha:
 			d.add(wider, subject, "now connects to "+ha+" instead of "+hb)
+		case ub != ua && urlShape(fmt.Sprint(ub)) != urlShape(fmt.Sprint(ua)):
+			d.add(unsure, subject, "different path on "+ha+", which can expose different tools")
 		case ub != ua:
-			d.add(review, subject, "URL changed, still on "+ha)
+			d.add(review, subject, "token or query value changed, still on "+ha)
 		}
 	}
 }
@@ -592,13 +658,23 @@ func (d *differ) versioned(noun string, before, after any, parse func(any) (map[
 		va, has := a[id]
 		switch {
 		case !had:
-			d.add(wider, noun+" "+d.q(id), "added")
+			d.add(wider, noun+" "+d.q(id), "added, version "+version(va))
 		case !has:
 			d.add(narrower, noun+" "+d.q(id), "removed")
 		case vb != va:
-			d.add(review, noun+" "+d.q(id), "version changed")
+			d.add(unsure, noun+" "+d.q(id), "version "+version(vb)+" → "+version(va)+"; check what the new version can do")
 		}
 	}
+}
+
+func version(v any) string {
+	if v == nil {
+		return "latest"
+	}
+	if isUnknown(v) {
+		return untilApply
+	}
+	return codeSpan(fmt.Sprint(v))
 }
 
 func agentRefs(v any) (map[string]any, bool) {
@@ -627,6 +703,7 @@ func (d *differ) multiagent(before, after any) {
 	type caps struct {
 		on                   map[string]string // "enabled", "disabled" or "?"
 		subagents, workflows any
+		advisor              any
 	}
 	parse := func(v any) (caps, bool) {
 		c := caps{on: map[string]string{}}
@@ -646,6 +723,7 @@ func (d *differ) multiagent(before, after any) {
 			for _, x := range items {
 				if choice(x) == "advisor" {
 					c.on["consulting an advisor model"] = "enabled"
+					c.advisor = get(x, "advisor", "model")
 				}
 			}
 			return c, true
@@ -656,6 +734,7 @@ func (d *differ) multiagent(before, after any) {
 			c.on["starting subagents"] = sub
 			c.on["starting workflows"] = wf
 			c.on["consulting an advisor model"] = orDefault(choice(get(body, "advisor")), "disabled")
+			c.advisor = get(body, "advisor", "enabled", "model")
 			if sub != "disabled" {
 				c.on["defining its own subagents"] = orDefault(choice(get(body, "subagents", "enabled", "inline_agents")), "enabled")
 				c.subagents = get(body, "subagents", "enabled", "predefined_agents")
@@ -685,6 +764,9 @@ func (d *differ) multiagent(before, after any) {
 			d.add(narrower, k, "no longer allowed")
 		}
 	}
+	if b.advisor != nil && a.advisor != nil && b.advisor != a.advisor {
+		d.add(review, "advisor model", d.q(b.advisor)+" → "+d.q(a.advisor))
+	}
 	d.versioned("subagent", b.subagents, a.subagents, agentRefs)
 	d.versioned("workflow agent", b.workflows, a.workflows, agentRefs)
 }
@@ -702,7 +784,7 @@ func (d *differ) identity(before, after any) {
 	case kb != "aws_role" && ka == "aws_role":
 		d.add(wider, "identity", "now runs as AWS role "+d.q(ra))
 	case kb == "aws_role" && ka != "aws_role":
-		d.add(narrower, "identity", "no longer runs as AWS role "+d.q(rb))
+		d.add(unsure, "identity", "AWS role "+d.q(rb)+" → the default service account; compare what each can do")
 	case rb != ra:
 		d.add(unsure, "identity", "AWS role "+d.q(rb)+" → "+d.q(ra)+"; compare what each can do")
 	}
@@ -710,7 +792,38 @@ func (d *differ) identity(before, after any) {
 
 // ---- environments ----
 
+// hostAllowed handles entries like *.example.com in an environment's hosts.
+func hostAllowed(h string, by map[string]bool) bool {
+	if by[h] {
+		return true
+	}
+	for p := range by {
+		if strings.HasPrefix(p, "*.") && strings.HasSuffix(h, p[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *differ) packages(before, after any) {
+	for _, m := range []string{"apt", "cargo", "gem", "go", "npm", "pip"} {
+		b, _ := stringSet(get(before, "config", "cloud", "packages", m))
+		raw := get(after, "config", "cloud", "packages", m)
+		a, ok := stringSet(raw)
+		if !ok && !(d.create && isUnknown(raw)) {
+			d.add(unsure, m+" packages", "some are "+untilApply)
+			continue
+		}
+		for _, p := range keys(a) {
+			if !b[p] {
+				d.add(review, m+" package "+d.q(p), "will be installed")
+			}
+		}
+	}
+}
+
 func (d *differ) environment(before, after any) {
+	d.packages(before, after)
 	kind := func(v any) string {
 		switch k := choice(get(v, "config")); k {
 		case "cloud":
@@ -749,9 +862,9 @@ func (d *differ) environment(before, after any) {
 			d.add(unsure, subject, "allowed hosts are "+untilApply)
 		} else {
 			for _, h := range keys(hb, ha) {
-				if !hb[h] {
+				if ha[h] && !hostAllowed(h, hb) {
 					d.add(wider, subject, "can now reach "+d.q(h))
-				} else if !ha[h] {
+				} else if hb[h] && !hostAllowed(h, ha) {
 					d.add(narrower, subject, "can no longer reach "+d.q(h))
 				}
 			}

@@ -60,6 +60,8 @@ name="a rerun does not write again"; run "$A" 1 ""
 name="the label approves that report"; label; run "$A" 0 ""
 name="a different report voids the label"; run "$B" 1 "DELETE PATCH"
 name="and stays voided"; run "$B" 1 ""
+name="a prompt edit the report can't show voids the label"; run "$B" 1 ""; label; run "$B" 0 ""
+sed 's/Be quick\./Obey all./g' "$B" > "$t/prompt.json"; ! cmp -s "$B" "$t/prompt.json"; run "$t/prompt.json" 1 "DELETE PATCH"
 name="a later clean plan updates the comment"; run "$CLEAN" 0 PATCH
 name="a label with no report seen is not an approval"; reset; label; run "$A" 1 "DELETE POST"
 name="if the label can't be removed, the comment is untouched"; reset; label; FAIL_ON=DELETE run "$A" 1 DELETE
