@@ -36,7 +36,7 @@ jobs:
     steps:
       # ... your checkout, terraform init, and:
       - run: terraform plan -out=plan.out
-      - uses: weslayer/agentdiff@v0.1.0
+      - uses: weslayer/agentdiff@v0.2.0
         with:
           plan: plan.out
           fail: false # only comment; remove this to enforce
@@ -112,7 +112,7 @@ It reads `anthropic_beta_agent` and `anthropic_beta_environment`, provider 0.2.0
 provider (0.5.1), run offline with a dummy key. The update plan starts from a handmade
 state file.
 
-To release: update the version in the example above, then push a tag such as `v0.1.0`. That
+To release: update the version in the example above, then push a tag such as `v0.2.0`. That
 builds the binaries.
 
 ## License
