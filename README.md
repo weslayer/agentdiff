@@ -36,7 +36,7 @@ jobs:
     steps:
       # ... your checkout, terraform init, and:
       - run: terraform plan -out=plan.out
-      - uses: weslayer/agentdiff@v0.2.0
+      - uses: weslayer/agentdiff@v0.3.0
         with:
           plan: plan.out
           fail: false # only comment; remove this to enforce
@@ -121,7 +121,7 @@ noted but doesn't fail.
 provider (0.5.1), run offline with a dummy key. The update plan starts from a handmade
 state file.
 
-To release: update the version in the example above, then push a tag such as `v0.2.0`. That
+To release: update the version in the example above, then push a tag such as `v0.3.0`. That
 builds the binaries.
 
 ## License
